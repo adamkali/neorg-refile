@@ -153,6 +153,13 @@ version: 1.1.1
 	Possums are natures pest control expert! They eat ticks and many other bugs that are dangerous to you and your family.
 	@end
 	Note that the end result of bothe `Neorg move up` and `Neorg move down` return the same node structure after the examples and is intential.
+*** `Neorg move pull`
+	This command is the effective opposite of {*** `Neorg refile to`}:
+	~ You instatiate the command any where in a working document
+	~ Your configured fuzzy finder will poll your workspace for notes
+	~ Once a note is selected you will then query from your fuzzy finder various nodes.
+	~ Oce a node is selected you will *yank* the node to the current file placed at the top of the file under the metadata.
+	~ Then you can move, promote, or demote the node to your heart's content.
 * Contributing
   Go ahead and contribute to this project, pull requests are welcome!
   And of course if you find any bugs please let me know in an issue.

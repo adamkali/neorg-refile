@@ -64,7 +64,17 @@ module.load = function()
 					max_args = 0,
 					name = "external.refile.move.down",
 				},
+				["repeat"] = {
+					min_args = 0,
+					max_args = 0,
+					name = "external.refile.move.repeat",
+				},
 			}
+		},
+		["pull"] = {
+			min_args = 0,
+			max_args = 0,
+			name = "external.refile.pull"
 		}
 	})
 end
@@ -74,7 +84,9 @@ module.events.subscribed = {
 		["external.refile.defined"] = true,
 		["external.refile.to"] = true,
 		["external.refile.move.up"] = true,
-		["external.refile.move.down"] = true
+		["external.refile.move.down"] = true,
+		["external.refile.move.repeat"] = true,
+		["external.refile.pull"] = true
 	}
 }
 
@@ -353,7 +365,8 @@ end
 module.private = {
 	get_heading_text = get_heading_text,
 	get_section_content = get_section_content,
-	fuzzy_finder = get_fuzzy_finder
+	fuzzy_finder = get_fuzzy_finder,
+	last_move_action = nil  -- Store the last move action for repeat
 }
 
 local refile_to_location = function(filename, lineno)
@@ -700,6 +713,9 @@ local move_up = function()
 
 	-- Move cursor to the new position of the heading
 	vim.api.nvim_win_set_cursor(0, {previous_heading_row + 1, 0})
+
+	-- Store last action for built-in repeat functionality
+	module.private.last_move_action = "up"
 end
 
 local move_down = function()
@@ -829,6 +845,182 @@ local move_down = function()
 
 	-- Move cursor to the new position of the heading
 	vim.api.nvim_win_set_cursor(0, {insert_position + 1, 0})
+
+	-- Store last action for built-in repeat functionality
+	module.private.last_move_action = "down"
+end
+
+local move_repeat = function()
+	if not module.private.last_move_action then
+		vim.notify("No previous move action to repeat", vim.log.levels.WARN)
+		return
+	end
+
+	if module.private.last_move_action == "up" then
+		move_up()
+	elseif module.private.last_move_action == "down" then
+		move_down()
+	end
+end
+
+local pull = function()
+	-- Get current workspace and buffer
+	local workspace_info = module.required["core.dirman"].get_current_workspace()
+	local workspace_path = tostring(workspace_info[2])
+	local current_bufnr = vim.api.nvim_get_current_buf()
+
+	-- Find all .norg files in the workspace
+	local handle = io.popen(string.format("find %s -type f -name '*.norg'", vim.fn.shellescape(workspace_path)))
+	if not handle then
+		vim.notify("Failed to search workspace for .norg files", vim.log.levels.ERROR)
+		return
+	end
+
+	local result = handle:read("*all")
+	handle:close()
+
+	-- Parse the file list and make them relative to workspace
+	local files = {}
+	for file in result:gmatch("[^\r\n]+") do
+		-- Make path relative to workspace
+		local relative = file:gsub("^" .. vim.pesc(workspace_path) .. "/", "")
+		table.insert(files, relative)
+	end
+
+	-- Sort files alphabetically
+	table.sort(files)
+
+	if #files == 0 then
+		vim.notify("No .norg files found in workspace", vim.log.levels.WARN)
+		return
+	end
+
+	-- Get the picker function
+	local picker = get_fuzzy_finder()
+
+	if not picker then
+		vim.notify("No fuzzy finder available", vim.log.levels.ERROR)
+		return
+	end
+
+	-- First picker: select source file
+	picker(files, function(selected_file)
+		local source_file = workspace_path .. "/" .. selected_file
+
+		-- Read and parse the source file to get all headings
+		local file = io.open(source_file, "r")
+		if not file then
+			vim.notify("Cannot open file: " .. source_file, vim.log.levels.ERROR)
+			return
+		end
+
+		local file_content = file:read("*all")
+		file:close()
+
+		-- Parse with treesitter to find all headings
+		local tree = vim.treesitter.get_string_parser(file_content, "norg"):parse()[1]
+		local root = tree:root()
+
+		local heading_query_string = [[
+			(heading1) @heading
+			(heading2) @heading
+			(heading3) @heading
+			(heading4) @heading
+			(heading5) @heading
+			(heading6) @heading
+		]]
+
+		local heading_query = vim.treesitter.query.parse("norg", heading_query_string)
+
+		-- Collect all headings with their positions
+		local headings = {}
+		for _, node in heading_query:iter_captures(root, file_content, 0, -1) do
+			local row, _, _, _ = node:range()
+
+			-- Get heading title
+			local title = nil
+			for child in node:iter_children() do
+				if child:type() == "paragraph_segment" then
+					title = vim.treesitter.get_node_text(child, file_content)
+					break
+				end
+			end
+
+			if title then
+				local level = tonumber(node:type():match("heading(%d+)"))
+				local indent = string.rep("  ", level - 1)  -- Visual indent for display
+				table.insert(headings, {
+					title = title,
+					display = indent .. title,
+					line = row + 1,  -- Convert to 1-indexed
+				})
+			end
+		end
+
+		if #headings == 0 then
+			vim.notify("No headings found in " .. selected_file, vim.log.levels.WARN)
+			return
+		end
+
+		-- Create display options
+		local heading_displays = {}
+		for _, h in ipairs(headings) do
+			table.insert(heading_displays, h.display)
+		end
+
+		-- Second picker: select heading to pull
+		picker(heading_displays, function(selected_display)
+			-- Find the selected heading
+			local selected_heading = nil
+			for _, h in ipairs(headings) do
+				if h.display == selected_display then
+					selected_heading = h
+					break
+				end
+			end
+
+			if not selected_heading then
+				vim.notify("Selected heading not found", vim.log.levels.ERROR)
+				return
+			end
+
+			-- Extract the section content from source file
+			local heading_text, section_content, heading_node, heading_line, end_row =
+				get_section_content(source_file, selected_heading.line)
+
+			if not heading_text then
+				vim.notify("Failed to extract section content", vim.log.levels.ERROR)
+				return
+			end
+
+			-- Build content to insert
+			local content_to_insert = heading_line .. "\n" .. section_content
+
+			-- Get current buffer content
+			local current_lines = vim.api.nvim_buf_get_lines(current_bufnr, 0, -1, false)
+
+			-- Find insert position (after metadata, before other headings)
+			local insert_position = 0
+			local in_metadata = false
+
+			for i, line in ipairs(current_lines) do
+				if line:match("^@document%.meta") then
+					in_metadata = true
+				elseif in_metadata and line:match("^@end") then
+					insert_position = i
+					break
+				end
+			end
+
+			-- Insert the content
+			local lines_to_insert = vim.split(content_to_insert, "\n")
+			table.insert(lines_to_insert, "")  -- Add blank line after
+
+			vim.api.nvim_buf_set_lines(current_bufnr, insert_position, insert_position, false, lines_to_insert)
+
+			vim.notify(string.format("Pulled '%s' from %s", heading_text, selected_file), vim.log.levels.INFO)
+		end, "Select Section to Pull")
+	end, "Pull from File")
 end
 
 module.public = {
@@ -837,6 +1029,8 @@ module.public = {
 	refile_to_location = refile_to_location,
 	move_up = move_up,
 	move_down = move_down,
+	move_repeat = move_repeat,
+	pull = pull,
 }
 
 module.on_event = function(event)
@@ -850,6 +1044,10 @@ module.on_event = function(event)
 		module.public.move_up()
 	elseif event.split_type[2] == "external.refile.move.down" then
 		module.public.move_down()
+	elseif event.split_type[2] == "external.refile.move.repeat" then
+		module.public.move_repeat()
+	elseif event.split_type[2] == "external.refile.pull" then
+		module.public.pull()
 	end
 end
 
